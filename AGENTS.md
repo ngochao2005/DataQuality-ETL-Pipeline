@@ -105,6 +105,8 @@ Required for integration tests:
 
 The current orchestrator, fact loader, and rejected-record reprocessor have TEST-only guards. Do not remove guards casually.
 
+`PIPELINE_ENV` is required and has no PRODUCTION default. Production requires both `PIPELINE_ENV=PRODUCTION` and `ALLOW_PRODUCTION=YES`.
+
 ## Python standards
 
 - Follow existing Python style and module structure.

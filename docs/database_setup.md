@@ -27,6 +27,16 @@ TEST schemas:
 - `sql/README.md`: setup safety and reproduction instructions.
 - `sql/Full_SQL.sql`: local-only machine-specific full dump. It is excluded from Git and is not a reusable migration script.
 
+## Environment selection
+
+`PIPELINE_ENV` has no implicit default.
+
+- `PIPELINE_ENV=TEST` maps to `staging_test`, `etl_test`, `dw_test`, and `mart_test`.
+- `PIPELINE_ENV=PRODUCTION` is allowed only with `ALLOW_PRODUCTION=YES`.
+- Missing or invalid environment values raise a clear configuration error.
+
+CI always uses TEST. Unit tests must not connect to SQL Server.
+
 Both scripts can contain create and alter statements. They must not be executed blindly.
 
 Before a database change:

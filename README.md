@@ -151,6 +151,15 @@ See [docs/database_setup.md](docs/database_setup.md).
 
 Database setup scripts must be reviewed before execution. Do not run `Full_SQL.sql` blindly. The full dump is excluded from version control because it may contain machine-specific SQL Server file paths.
 
+`PIPELINE_ENV` is required and has no production default:
+
+- `PIPELINE_ENV=TEST` for TEST schemas.
+- `PIPELINE_ENV=PRODUCTION` plus `ALLOW_PRODUCTION=YES` for an explicitly authorized production run.
+
+```powershell
+$env:PIPELINE_ENV = "TEST"
+```
+
 ## Installation
 
 ```powershell
