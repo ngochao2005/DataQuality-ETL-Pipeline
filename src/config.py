@@ -2,10 +2,14 @@
 import os
 
 
-PIPELINE_ENV = os.getenv(
-    "PIPELINE_ENV",
-    "PRODUCTION"
-).strip().upper()
+raw_pipeline_env = os.getenv("PIPELINE_ENV")
+
+if raw_pipeline_env is None:
+    raise ValueError(
+        "PIPELINE_ENV is required. Set it explicitly to TEST or PRODUCTION."
+    )
+
+PIPELINE_ENV = raw_pipeline_env.strip().upper()
 
 
 ENVIRONMENTS = {
@@ -28,6 +32,15 @@ if PIPELINE_ENV not in ENVIRONMENTS:
     raise ValueError(
         f"Invalid PIPELINE_ENV: {PIPELINE_ENV}. "
         "Allowed values: PRODUCTION, TEST."
+    )
+
+if (
+    PIPELINE_ENV == "PRODUCTION"
+    and os.getenv("ALLOW_PRODUCTION", "").strip().upper() != "YES"
+):
+    raise ValueError(
+        "PRODUCTION execution requires explicit opt-in. "
+        "Set ALLOW_PRODUCTION=YES only for an authorized production run."
     )
 
 
