@@ -21,11 +21,11 @@ GO
 IF OBJECT_ID('staging_test.RawRetailTransactions', 'U') IS NULL
 CREATE TABLE staging_test.RawRetailTransactions (
     RawRecordID bigint IDENTITY(1,1) NOT NULL,
-    SourceFileID bigint NULL,
+    SourceFileID bigint NOT NULL,
     SourceFileName nvarchar(255) NULL,
     ETLRunID uniqueidentifier NOT NULL,
-    SourceSheet nvarchar(100) NULL,
-    SourceRowNumber bigint NULL,
+    SourceSheet nvarchar(100) NOT NULL,
+    SourceRowNumber bigint NOT NULL,
     InvoiceRaw nvarchar(100) NULL,
     StockCodeRaw nvarchar(100) NULL,
     DescriptionRaw nvarchar(500) NULL,
@@ -258,8 +258,16 @@ BEGIN
 END;
 GO
 
-IF NOT EXISTS (SELECT 1 FROM dw_test.DimCustomer WHERE CustomerKey = 0 AND IsUnknown = 1)
-    THROW 50001, 'UNKNOWN customer member is missing or invalid.', 1;
+IF EXISTS (
+    SELECT 1
+    FROM dw_test.DimCustomer
+    WHERE CustomerKey = 0
+      AND (IsUnknown <> 1 OR CustomerID <> 'UNKNOWN')
+)
+    THROW 50001, 'UNKNOWN customer member key 0 is inconsistent.', 1;
+
+IF (SELECT COUNT(*) FROM dw_test.DimCustomer WHERE CustomerKey = 0 AND IsUnknown = 1) <> 1
+    THROW 50002, 'UNKNOWN customer member must exist exactly once.', 1;
 GO
 
 IF OBJECT_ID('staging_test.vw_TestRawRetailTransactions', 'V') IS NULL
@@ -298,6 +306,65 @@ SELECT
 FROM etl_test.ETLDataQualityResults dq');
 GO
 
+IF OBJECT_ID('mart_test.vw_DailySalesSummary', 'V') IS NULL
+EXEC('CREATE VIEW mart_test.vw_DailySalesSummary AS
+SELECT
+    d.DateKey,
+    d.FullDate,
+    d.[Year],
+    d.Quarter,
+    d.[Month],
+    d.MonthName,
+    COUNT_BIG(*) AS TotalTransactions,
+    SUM(CASE WHEN f.TransactionType = ''NORMAL_TRANSACTION'' THEN f.Quantity ELSE 0 END) AS NormalQuantity,
+    SUM(CASE WHEN f.TransactionType = ''NORMAL_TRANSACTION'' THEN f.LineAmount ELSE 0 END) AS GrossSalesAmount
+FROM dw_test.FactRetailTransactions f
+INNER JOIN dw_test.DimDate d ON f.DateKey = d.DateKey
+GROUP BY d.DateKey, d.FullDate, d.[Year], d.Quarter, d.[Month], d.MonthName');
+GO
+
+IF OBJECT_ID('mart_test.vw_ProductSalesSummary', 'V') IS NULL
+EXEC('CREATE VIEW mart_test.vw_ProductSalesSummary AS
+SELECT
+    p.ProductKey,
+    p.StockCode,
+    p.ProductDescription,
+    p.ProductType,
+    p.IsSpecialItem,
+    COUNT_BIG(*) AS TotalTransactionLines,
+    SUM(CASE WHEN f.TransactionType = ''NORMAL_TRANSACTION'' THEN f.Quantity ELSE 0 END) AS TotalQuantitySold,
+    SUM(CASE WHEN f.TransactionType = ''NORMAL_TRANSACTION'' THEN f.LineAmount ELSE 0 END) AS GrossSalesAmount
+FROM dw_test.FactRetailTransactions f
+INNER JOIN dw_test.DimProductService p ON f.ProductKey = p.ProductKey
+GROUP BY p.ProductKey, p.StockCode, p.ProductDescription, p.ProductType, p.IsSpecialItem');
+GO
+
+IF OBJECT_ID('mart_test.vw_CountrySalesSummary', 'V') IS NULL
+EXEC('CREATE VIEW mart_test.vw_CountrySalesSummary AS
+SELECT
+    c.CountryKey,
+    c.CountryName,
+    COUNT_BIG(*) AS TotalTransactionLines,
+    SUM(CASE WHEN f.TransactionType = ''NORMAL_TRANSACTION'' THEN f.Quantity ELSE 0 END) AS TotalQuantitySold,
+    SUM(CASE WHEN f.TransactionType = ''NORMAL_TRANSACTION'' THEN f.LineAmount ELSE 0 END) AS GrossSalesAmount
+FROM dw_test.FactRetailTransactions f
+INNER JOIN dw_test.DimCountry c ON f.CountryKey = c.CountryKey
+GROUP BY c.CountryKey, c.CountryName');
+GO
+
+IF OBJECT_ID('mart_test.vw_DataQualitySummary', 'V') IS NULL
+EXEC('CREATE VIEW mart_test.vw_DataQualitySummary AS
+SELECT
+    dq.ETLRunID,
+    COUNT(*) AS TotalRulesExecuted,
+    SUM(dq.FailedRecords) AS TotalRuleViolations,
+    SUM(CASE WHEN dq.Severity = ''ERROR'' THEN dq.FailedRecords ELSE 0 END) AS ErrorViolations,
+    SUM(CASE WHEN dq.Severity = ''WARNING'' THEN dq.FailedRecords ELSE 0 END) AS WarningViolations,
+    AVG(CAST(dq.PassRate AS decimal(10,4))) AS AveragePassRate
+FROM etl_test.ETLDataQualityResults dq
+GROUP BY dq.ETLRunID');
+GO
+
 IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_RawRetailTest_SourceFile')
 ALTER TABLE staging_test.RawRetailTransactions ADD CONSTRAINT FK_RawRetailTest_SourceFile FOREIGN KEY (SourceFileID) REFERENCES etl_test.ETLSourceFiles(SourceFileID);
 IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_RawRetailTest_ETLRun')
@@ -334,4 +401,97 @@ IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_FactRetailTest_Co
 ALTER TABLE dw_test.FactRetailTransactions ADD CONSTRAINT FK_FactRetailTest_Country FOREIGN KEY (CountryKey) REFERENCES dw_test.DimCountry(CountryKey);
 IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_FactRetailTest_ETLRun')
 ALTER TABLE dw_test.FactRetailTransactions ADD CONSTRAINT FK_FactRetailTest_ETLRun FOREIGN KEY (ETLRunID) REFERENCES etl_test.ETLExecutionLog(ETLRunID);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_ETLTestRejectRecords_ReprocessedRun')
+ALTER TABLE etl_test.ETLRejectRecords ADD CONSTRAINT FK_ETLTestRejectRecords_ReprocessedRun FOREIGN KEY (ReprocessedETLRunID) REFERENCES etl_test.ETLExecutionLog(ETLRunID);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_RawRetailTransactions_Test_ETLRunID' AND object_id = OBJECT_ID('staging_test.RawRetailTransactions'))
+CREATE NONCLUSTERED INDEX IX_RawRetailTransactions_Test_ETLRunID ON staging_test.RawRetailTransactions(ETLRunID);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_RawRetailTransactions_Test_SourceFileID' AND object_id = OBJECT_ID('staging_test.RawRetailTransactions'))
+CREATE NONCLUSTERED INDEX IX_RawRetailTransactions_Test_SourceFileID ON staging_test.RawRetailTransactions(SourceFileID);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ETLTestRejectRecords_ETLRunID' AND object_id = OBJECT_ID('etl_test.ETLRejectRecords'))
+CREATE NONCLUSTERED INDEX IX_ETLTestRejectRecords_ETLRunID ON etl_test.ETLRejectRecords(ETLRunID);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ETLTestRejectRecords_RawRecordID' AND object_id = OBJECT_ID('etl_test.ETLRejectRecords'))
+CREATE NONCLUSTERED INDEX IX_ETLTestRejectRecords_RawRecordID ON etl_test.ETLRejectRecords(RawRecordID);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ETLTestRejectCorrections_RawRecordID' AND object_id = OBJECT_ID('etl_test.ETLRejectCorrections'))
+CREATE NONCLUSTERED INDEX IX_ETLTestRejectCorrections_RawRecordID ON etl_test.ETLRejectCorrections(RawRecordID);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DQResults_Test_ETLRunID' AND object_id = OBJECT_ID('etl_test.ETLDataQualityResults'))
+CREATE NONCLUSTERED INDEX IX_DQResults_Test_ETLRunID ON etl_test.ETLDataQualityResults(ETLRunID);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DuplicateRecords_Test_ETLRunID' AND object_id = OBJECT_ID('etl_test.ETLDuplicateRecords'))
+CREATE NONCLUSTERED INDEX IX_DuplicateRecords_Test_ETLRunID ON etl_test.ETLDuplicateRecords(ETLRunID);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_BusinessExceptions_Test_ETLRunID' AND object_id = OBJECT_ID('etl_test.ETLBusinessExceptions'))
+CREATE NONCLUSTERED INDEX IX_BusinessExceptions_Test_ETLRunID ON etl_test.ETLBusinessExceptions(ETLRunID);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TestFact_DateKey' AND object_id = OBJECT_ID('dw_test.FactRetailTransactions'))
+CREATE NONCLUSTERED INDEX IX_TestFact_DateKey ON dw_test.FactRetailTransactions(DateKey);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TestFact_ProductKey' AND object_id = OBJECT_ID('dw_test.FactRetailTransactions'))
+CREATE NONCLUSTERED INDEX IX_TestFact_ProductKey ON dw_test.FactRetailTransactions(ProductKey);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TestFact_CustomerKey' AND object_id = OBJECT_ID('dw_test.FactRetailTransactions'))
+CREATE NONCLUSTERED INDEX IX_TestFact_CustomerKey ON dw_test.FactRetailTransactions(CustomerKey);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TestFact_CountryKey' AND object_id = OBJECT_ID('dw_test.FactRetailTransactions'))
+CREATE NONCLUSTERED INDEX IX_TestFact_CountryKey ON dw_test.FactRetailTransactions(CountryKey);
+GO
+
+IF EXISTS (
+    SELECT 1
+    FROM (VALUES
+        ('staging_test.RawRetailTransactions','RawRecordID'),('staging_test.RawRetailTransactions','SourceFileID'),
+        ('staging_test.RawRetailTransactions','ETLRunID'),('staging_test.RawRetailTransactions','SourceSheet'),
+        ('staging_test.RawRetailTransactions','SourceRowNumber'),('staging_test.RawRetailTransactions','InvoiceRaw'),
+        ('staging_test.RawRetailTransactions','StockCodeRaw'),('staging_test.RawRetailTransactions','DescriptionRaw'),
+        ('staging_test.RawRetailTransactions','QuantityRaw'),('staging_test.RawRetailTransactions','InvoiceDateRaw'),
+        ('staging_test.RawRetailTransactions','PriceRaw'),('staging_test.RawRetailTransactions','CustomerIDRaw'),
+        ('staging_test.RawRetailTransactions','CountryRaw'),
+        ('etl_test.ETLExecutionLog','ETLRunID'),('etl_test.ETLExecutionLog','RunStatus'),
+        ('etl_test.ETLSourceFiles','SourceFileID'),('etl_test.ETLSourceFiles','FileHash'),
+        ('etl_test.ETLRejectRecords','RejectRecordID'),('etl_test.ETLRejectRecords','RejectStatus'),
+        ('etl_test.ETLRejectRecords','ReprocessedETLRunID'),
+        ('etl_test.ETLRejectCorrections','CorrectionID'),('etl_test.ETLRejectCorrections','RejectRecordID'),
+        ('etl_test.ETLRejectCorrections','RawRecordID'),('etl_test.ETLRejectCorrections','CorrectionStatus'),
+        ('dw_test.FactRetailTransactions','FactTransactionKey'),('dw_test.FactRetailTransactions','DateKey'),
+        ('dw_test.FactRetailTransactions','ProductKey'),('dw_test.FactRetailTransactions','CustomerKey'),
+        ('dw_test.FactRetailTransactions','CountryKey'),('dw_test.FactRetailTransactions','RawRecordID'),
+        ('dw_test.FactRetailTransactions','ETLRunID'),('dw_test.FactRetailTransactions','InvoiceNumber'),
+        ('dw_test.FactRetailTransactions','InvoiceDate'),('dw_test.FactRetailTransactions','Quantity'),
+        ('dw_test.FactRetailTransactions','UnitPrice'),('dw_test.FactRetailTransactions','LineAmount'),
+        ('dw_test.FactRetailTransactions','TransactionType')
+    ) AS required(object_name,column_name)
+    LEFT JOIN sys.columns c ON c.object_id = OBJECT_ID(required.object_name)
+        AND c.name = required.column_name
+    WHERE c.column_id IS NULL
+)
+THROW 50020, 'TEST setup compatibility check failed: a required table or column is missing.', 1;
+GO
+
+IF EXISTS (
+    SELECT 1
+    FROM sys.columns c
+    WHERE c.object_id IN (
+        OBJECT_ID('staging_test.RawRetailTransactions'),
+        OBJECT_ID('dw_test.FactRetailTransactions')
+    )
+      AND (
+          (c.name = 'RawRecordID' AND c.system_type_id <> TYPE_ID('bigint'))
+          OR (c.name = 'ETLRunID' AND c.system_type_id <> TYPE_ID('uniqueidentifier'))
+          OR (c.name = 'DateKey' AND c.system_type_id <> TYPE_ID('int'))
+          OR (c.name = 'ProductKey' AND c.system_type_id <> TYPE_ID('int'))
+          OR (c.name = 'CustomerKey' AND c.system_type_id <> TYPE_ID('int'))
+          OR (c.name = 'CountryKey' AND c.system_type_id <> TYPE_ID('int'))
+          OR (c.name = 'Quantity' AND c.system_type_id <> TYPE_ID('int'))
+          OR (c.name = 'UnitPrice' AND c.system_type_id <> TYPE_ID('decimal'))
+      )
+)
+THROW 50021, 'TEST setup compatibility check failed: a required key or fact column has an incompatible type.', 1;
 GO
