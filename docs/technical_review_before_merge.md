@@ -504,3 +504,14 @@ Conditions before merge:
 4. Update or remove setup claims if live SQL validation finds drift.
 
 This approval status is not SQL Server validation evidence.
+
+### 9.4 CI remediation verification
+
+- A post-remediation GitHub Actions run failed because `src/database.py` exposed `engine=None`, preventing unit tests from patching `engine.begin`.
+- This was corrected with a non-connecting unavailable-engine placeholder.
+- The latest PR CI run completed successfully:
+  - Run: https://github.com/ngochao2005/DataQuality-ETL-Pipeline/actions/runs/51959590186
+  - Result: success
+  - Unit tests: 50 database-independent tests
+  - Python compilation: success
+- No integration tests or SQL Server operations are included in this run.
