@@ -17,7 +17,21 @@ TRUST_SERVER_CERTIFICATE = os.getenv(
     "DB_TRUST_SERVER_CERTIFICATE", "yes"
 )
 
-engine = None
+class _UnavailableDatabaseEngine:
+    def begin(self):
+        raise RuntimeError(
+            "Database configuration is incomplete. "
+            "Set DB_SERVER, DB_NAME, and DB_DRIVER."
+        )
+
+    def connect(self):
+        raise RuntimeError(
+            "Database configuration is incomplete. "
+            "Set DB_SERVER, DB_NAME, and DB_DRIVER."
+        )
+
+
+engine = _UnavailableDatabaseEngine()
 
 if DB_SERVER and DB_NAME and DB_DRIVER:
     connection_string = (
@@ -41,12 +55,6 @@ if DB_SERVER and DB_NAME and DB_DRIVER:
 
 
 def test_connection():
-    if engine is None:
-        raise RuntimeError(
-            "Database configuration is incomplete. "
-            "Set DB_SERVER, DB_NAME, and DB_DRIVER."
-        )
-
     with engine.connect() as connection:
         result = connection.execute(
             text("SELECT DB_NAME()")
