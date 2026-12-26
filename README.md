@@ -131,6 +131,12 @@ Do not enable integration tests against production schemas.
 
 This project expects database `DataQualityDB`.
 
+Use the clean setup scripts instead of executing the local database dump:
+
+- [sql/test_setup.sql](sql/test_setup.sql)
+- [sql/production_setup.sql](sql/production_setup.sql)
+- [sql/README.md](sql/README.md)
+
 Environment configuration is provided through `.env`:
 
 ```text
@@ -143,7 +149,7 @@ DB_TRUST_SERVER_CERTIFICATE=yes
 
 See [docs/database_setup.md](docs/database_setup.md).
 
-Database setup scripts must be reviewed before execution. Do not run `DATA_ETL.sql` or `Full_SQL.sql` blindly. The full dump is excluded from version control because it may contain machine-specific SQL Server file paths.
+Database setup scripts must be reviewed before execution. Do not run `Full_SQL.sql` blindly. The full dump is excluded from version control because it may contain machine-specific SQL Server file paths.
 
 ## Installation
 
@@ -193,5 +199,4 @@ reports/    Aggregate profiling reports
 - Production execution support with least-privilege credentials.
 - Retry and concurrent-run protection.
 - Step-level ETL timing and structured observability.
-- CI/CD pipeline.
 - Power BI semantic model and dashboard.

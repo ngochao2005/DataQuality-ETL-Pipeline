@@ -42,6 +42,18 @@ The integration suite currently uses fixed ETL run IDs and fixed TEST records. I
 
 Do not assume the integration database is reproducibly initialized by pytest. Inspect fixed fixture IDs and any required rows before enabling integration tests.
 
+## Missing coverage and recommended fixtures
+
+The current unit suite does not directly exercise data-quality rule SQL, dimension/fact classification, or reprocessing classification. Recommended additions:
+
+- Synthetic records for each DQ001-DQ012 condition.
+- Synthetic staging rows with missing, blank, malformed, cancellation, negative and zero values.
+- Synthetic dimension mappings for present and missing date/product/country keys.
+- Synthetic correction records that replace only selected raw fields.
+- Synthetic duplicate groups with stable RawRecordIDs.
+
+Integration fixtures should create isolated TEST rows and remove or rollback only those rows. Fixed production-like IDs and fixed database state should not be prerequisites for unit tests.
+
 Current integration modules:
 
 - `test_database_connection.py`

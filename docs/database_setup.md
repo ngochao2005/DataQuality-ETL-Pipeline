@@ -22,8 +22,10 @@ TEST schemas:
 
 ## Existing SQL files
 
-- `sql/DATA_ETL.sql`: production-oriented object script.
-- `sql/Full_SQL.sql`: full database dump, including production and TEST objects.
+- `sql/test_setup.sql`: clean TEST setup script.
+- `sql/production_setup.sql`: clean production setup script.
+- `sql/README.md`: setup safety and reproduction instructions.
+- `sql/Full_SQL.sql`: local-only machine-specific full dump. It is excluded from Git and is not a reusable migration script.
 
 Both scripts can contain create and alter statements. They must not be executed blindly.
 
