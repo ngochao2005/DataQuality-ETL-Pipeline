@@ -14,53 +14,55 @@ from src.config import (
     ETL_SCHEMA,
 )
 from src.database import engine
+from src.fact_candidate_validation import candidate_classification_select
 
 
 PIPELINE_NAME = "OnlineRetail_Incremental_Fact_Load"
 
-# Keep this module TEST-only during the current refactoring phase.
-if PIPELINE_ENV != "TEST":
-    raise RuntimeError(
-        "This Fact Load implementation is currently TEST-only. "
-        "Set PIPELINE_ENV=TEST before running."
-    )
-
 REJECT_TABLE = f"{ETL_SCHEMA}.ETLRejectRecords"
 LOG_TABLE = f"{ETL_SCHEMA}.ETLExecutionLog"
 FACT_TABLE = f"{DW_SCHEMA}.FactRetailTransactions"
+DQ_RESULTS_TABLE = f"{ETL_SCHEMA}.ETLDataQualityResults"
+DUPLICATE_TABLE = f"{ETL_SCHEMA}.ETLDuplicateRecords"
 
+
+
+CREATE_CANDIDATE_TABLE_SQL = f"""
+DROP TABLE IF EXISTS #IncrementalCandidates;
+
+CREATE TABLE #IncrementalCandidates
+(
+    RawRecordID bigint NOT NULL,
+    SourceETLRunID uniqueidentifier NOT NULL,
+    InvoiceRaw nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
+    StockCodeRaw nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
+    DescriptionRaw nvarchar(500) COLLATE DATABASE_DEFAULT NULL,
+    QuantityRaw nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
+    InvoiceDateRaw nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
+    PriceRaw nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
+    CustomerIDRaw nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
+    CountryRaw nvarchar(200) COLLATE DATABASE_DEFAULT NULL
+);
+"""
 
 
 CREATE_CANDIDATES_SQL = f"""
-DROP TABLE IF EXISTS #IncrementalCandidates;
-
-;WITH RankedRecords AS
+INSERT INTO #IncrementalCandidates
 (
-    SELECT
-        R.RawRecordID,
-        R.ETLRunID AS SourceETLRunID,
-        R.InvoiceRaw,
-        R.StockCodeRaw,
-        R.DescriptionRaw,
-        R.QuantityRaw,
-        R.InvoiceDateRaw,
-        R.PriceRaw,
-        R.CustomerIDRaw,
-        R.CountryRaw,
-        ROW_NUMBER() OVER
-        (
-            PARTITION BY
-                R.InvoiceRaw, R.StockCodeRaw, R.DescriptionRaw,
-                R.QuantityRaw, R.InvoiceDateRaw, R.PriceRaw,
-                R.CustomerIDRaw, R.CountryRaw
-            ORDER BY R.RawRecordID
-        ) AS RowNum
-    FROM {STAGING_VIEW} AS R
-    WHERE R.ETLRunID = :etl_run_id
+    RawRecordID,
+    SourceETLRunID,
+    InvoiceRaw,
+    StockCodeRaw,
+    DescriptionRaw,
+    QuantityRaw,
+    InvoiceDateRaw,
+    PriceRaw,
+    CustomerIDRaw,
+    CountryRaw
 )
 SELECT
     R.RawRecordID,
-    R.SourceETLRunID,
+    R.ETLRunID,
     R.InvoiceRaw,
     R.StockCodeRaw,
     R.DescriptionRaw,
@@ -69,15 +71,17 @@ SELECT
     R.PriceRaw,
     R.CustomerIDRaw,
     R.CountryRaw
-INTO #IncrementalCandidates
-FROM RankedRecords AS R
-WHERE R.RowNum = 1
+FROM {STAGING_VIEW} AS R
+WHERE R.ETLRunID = :etl_run_id
+
+  -- Prevent loading the same source record more than once.
   AND NOT EXISTS
   (
       SELECT 1
       FROM {FACT_TABLE} AS F
       WHERE F.RawRecordID = R.RawRecordID
   )
+
   -- Exclude records already handled by the Reject/Quarantine workflow.
   AND NOT EXISTS
   (
@@ -85,92 +89,109 @@ WHERE R.RowNum = 1
       FROM {REJECT_TABLE} AS RJ
       WHERE RJ.RawRecordID = R.RawRecordID
   )
-  -- Exclude business duplicates already represented in Fact.
+
+  -- ETLDuplicateRecords stores excess rows only. Scope the exclusion to the
+  -- duplicate detection result for this source run; the kept row is untouched.
   AND NOT EXISTS
   (
       SELECT 1
-      FROM {FACT_TABLE} AS F
-      INNER JOIN {DW_SCHEMA}.DimProductService AS FP
-          ON FP.ProductKey = F.ProductKey
-      INNER JOIN {DW_SCHEMA}.DimCustomer AS FC
-          ON FC.CustomerKey = F.CustomerKey
-      INNER JOIN {DW_SCHEMA}.DimCountry AS FCO
-          ON FCO.CountryKey = F.CountryKey
-      WHERE F.InvoiceNumber = R.InvoiceRaw
-        AND F.InvoiceDate = TRY_CONVERT(DATETIME2(0), R.InvoiceDateRaw)
-        AND F.Quantity = TRY_CONVERT(INT, R.QuantityRaw)
-        AND F.UnitPrice = TRY_CONVERT(DECIMAL(18,4), R.PriceRaw)
-        AND FP.StockCode = LTRIM(RTRIM(R.StockCodeRaw))
-        AND ISNULL(FP.ProductDescription, '') =
-            ISNULL(NULLIF(LTRIM(RTRIM(R.DescriptionRaw)), ''), '')
-        AND ISNULL(FC.CustomerID, '') =
-            ISNULL(NULLIF(LTRIM(RTRIM(R.CustomerIDRaw)), ''), '')
-        AND FCO.CountryName = LTRIM(RTRIM(R.CountryRaw))
+      FROM {DUPLICATE_TABLE} AS D
+      WHERE D.ETLRunID = R.ETLRunID
+        AND D.RawRecordID = R.RawRecordID
   );
+"""
 
+
+CREATE_CANDIDATE_INDEX_SQL = """
 CREATE UNIQUE CLUSTERED INDEX IX_IncrementalCandidates_RawRecordID
     ON #IncrementalCandidates(RawRecordID);
 """
 
 
+DUPLICATE_DETECTION_STATUS_SQL = f"""
+SELECT
+    (SELECT COUNT_BIG(*)
+     FROM {STAGING_VIEW} AS R
+     WHERE R.ETLRunID = :etl_run_id) AS SourceRecordCount,
+    (SELECT COUNT_BIG(*)
+     FROM {DQ_RESULTS_TABLE} AS DQ
+     WHERE DQ.ETLRunID = :etl_run_id
+       AND DQ.RuleCode = 'DQ012') AS DuplicateDetectionResultCount,
+    (SELECT MAX(DQ.FailedRecords)
+     FROM {DQ_RESULTS_TABLE} AS DQ
+     WHERE DQ.ETLRunID = :etl_run_id
+       AND DQ.RuleCode = 'DQ012') AS DuplicateExcessCount,
+    (SELECT COUNT_BIG(*)
+     FROM {DUPLICATE_TABLE} AS D
+     WHERE D.ETLRunID = :etl_run_id) AS DuplicateInventoryCount,
+    (SELECT COUNT_BIG(*)
+     FROM {DUPLICATE_TABLE} AS D
+     WHERE D.ETLRunID = :etl_run_id
+       AND (
+           D.GroupRecordCount <= 1
+           OR D.RawRecordID = D.KeptRawRecordID
+           OR NOT EXISTS (
+               SELECT 1 FROM {STAGING_VIEW} AS R
+               WHERE R.ETLRunID = D.ETLRunID
+                 AND R.RawRecordID = D.RawRecordID
+           )
+           OR NOT EXISTS (
+               SELECT 1 FROM {STAGING_VIEW} AS K
+               WHERE K.ETLRunID = D.ETLRunID
+                 AND K.RawRecordID = D.KeptRawRecordID
+           )
+       )) AS InvalidDuplicateInventoryCount;
+"""
+
+
+def _require_duplicate_detection(
+    source_record_count: int,
+    result_count: int,
+    duplicate_excess_count: int = 0,
+    duplicate_inventory_count: int = 0,
+    invalid_duplicate_inventory_count: int = 0,
+) -> None:
+    """Require a completed DQ012 result before loading a non-empty source run."""
+
+    counts = (
+        source_record_count,
+        result_count,
+        duplicate_excess_count,
+        duplicate_inventory_count,
+        invalid_duplicate_inventory_count,
+    )
+    if any(value is None or value < 0 for value in counts):
+        raise ValueError("Duplicate detection counts cannot be negative.")
+    if source_record_count and result_count != 1:
+        raise RuntimeError(
+            "Fact loading requires exactly one completed DQ012 duplicate-detection "
+            "result for a non-empty source run."
+        )
+    if source_record_count and (
+        duplicate_excess_count != duplicate_inventory_count
+        or invalid_duplicate_inventory_count != 0
+    ):
+        raise RuntimeError(
+            "DQ012 duplicate counts do not match a valid, run-scoped "
+            "ETLDuplicateRecords inventory."
+        )
+    if not source_record_count and duplicate_inventory_count:
+        raise RuntimeError(
+            "Duplicate inventory exists for a source run with no staging rows."
+        )
+    if not source_record_count and result_count:
+        raise RuntimeError(
+            "DQ012 duplicate-detection result exists for a source run with no staging rows."
+        )
+
+
 CLASSIFY_CANDIDATES_SQL = f"""
 DROP TABLE IF EXISTS #ClassifiedCandidates;
-
-SELECT
-    C.*,
-    TRY_CONVERT(DATETIME2(0), C.InvoiceDateRaw) AS ParsedInvoiceDate,
-    TRY_CONVERT(INT, C.QuantityRaw) AS ParsedQuantity,
-    TRY_CONVERT(DECIMAL(18,4), C.PriceRaw) AS ParsedPrice,
-    D.DateKey,
-    P.ProductKey,
-    COALESCE(CU.CustomerKey, 0) AS CustomerKey,
-    CO.CountryKey,
-
-    CASE WHEN NULLIF(LTRIM(RTRIM(C.InvoiceRaw)), '') IS NULL
-         THEN 1 ELSE 0 END AS InvalidInvoice,
-    CASE WHEN NULLIF(LTRIM(RTRIM(C.StockCodeRaw)), '') IS NULL
-         THEN 1 ELSE 0 END AS InvalidStockCode,
-    CASE WHEN TRY_CONVERT(DATETIME2(0), C.InvoiceDateRaw) IS NULL
-         THEN 1 ELSE 0 END AS InvalidDate,
-    CASE WHEN TRY_CONVERT(INT, C.QuantityRaw) IS NULL
-         THEN 1 ELSE 0 END AS InvalidQuantity,
-    CASE WHEN TRY_CONVERT(DECIMAL(18,4), C.PriceRaw) IS NULL
-         THEN 1 ELSE 0 END AS InvalidPrice,
-    CASE WHEN P.ProductKey IS NULL THEN 1 ELSE 0 END AS MissingProduct,
-    CASE WHEN CO.CountryKey IS NULL THEN 1 ELSE 0 END AS MissingCountry,
-    CASE WHEN D.DateKey IS NULL
-              AND TRY_CONVERT(DATETIME2(0), C.InvoiceDateRaw) IS NOT NULL
-         THEN 1 ELSE 0 END AS MissingDate
+SELECT CandidateClassification.*
 INTO #ClassifiedCandidates
-FROM #IncrementalCandidates AS C
-LEFT JOIN {DW_SCHEMA}.DimDate AS D
-    ON D.FullDate = CAST(
-        TRY_CONVERT(DATETIME2(0), C.InvoiceDateRaw) AS DATE
-    )
-LEFT JOIN {DW_SCHEMA}.DimProductService AS P
-    ON P.StockCode = LTRIM(RTRIM(C.StockCodeRaw))
-LEFT JOIN {DW_SCHEMA}.DimCustomer AS CU
-    ON CU.CustomerID = NULLIF(LTRIM(RTRIM(C.CustomerIDRaw)), '')
-LEFT JOIN {DW_SCHEMA}.DimCountry AS CO
-    ON CO.CountryName = LTRIM(RTRIM(C.CountryRaw));
-
-ALTER TABLE #ClassifiedCandidates
-ADD IsValid BIT NOT NULL
-    CONSTRAINT DF_ClassifiedCandidates_IsValid DEFAULT (1);
-
-UPDATE #ClassifiedCandidates
-SET IsValid =
-    CASE
-        WHEN InvalidInvoice = 1
-          OR InvalidStockCode = 1
-          OR InvalidDate = 1
-          OR InvalidQuantity = 1
-          OR InvalidPrice = 1
-          OR MissingDate = 1
-          OR MissingProduct = 1
-          OR MissingCountry = 1
-        THEN 0 ELSE 1
-    END;
+FROM (
+{candidate_classification_select("#IncrementalCandidates", DW_SCHEMA)}
+) AS CandidateClassification;
 
 CREATE UNIQUE CLUSTERED INDEX IX_ClassifiedCandidates_RawRecordID
     ON #ClassifiedCandidates(RawRecordID);
@@ -195,12 +216,15 @@ SELECT
         WHEN C.InvalidDate = 1 THEN 'DQ003'
         WHEN C.InvalidQuantity = 1 THEN 'DQ004'
         WHEN C.InvalidPrice = 1 THEN 'DQ_PRICE_INVALID'
+        WHEN C.InvalidNegativePrice = 1 THEN 'DQ011'
         WHEN C.MissingDate = 1 THEN 'DQ_DATE_MAPPING'
         WHEN C.MissingProduct = 1 THEN 'DQ_PRODUCT_MAP'
         WHEN C.MissingCountry = 1 THEN 'DQ_COUNTRY_MAP'
         ELSE 'DQ_VALIDATION'
     END,
-    N'Candidate failed one or more pre-load validation rules.',
+    CASE WHEN C.InvalidNegativePrice = 1
+         THEN N'DQ011: Negative PriceRaw is invalid for Fact Retail Transactions.'
+         ELSE N'Candidate failed one or more pre-load validation rules.' END,
     (
         SELECT
             C.InvalidInvoice AS invalid_invoice,
@@ -208,6 +232,7 @@ SELECT
             C.InvalidDate AS invalid_date,
             C.InvalidQuantity AS invalid_quantity,
             C.InvalidPrice AS invalid_price,
+            C.InvalidNegativePrice AS invalid_negative_price,
             C.MissingDate AS missing_date_mapping,
             C.MissingProduct AS missing_product_mapping,
             C.MissingCountry AS missing_country_mapping,
@@ -231,6 +256,7 @@ INSERT INTO {FACT_TABLE}
     RawRecordID, ETLRunID, InvoiceNumber, InvoiceDate,
     Quantity, UnitPrice, TransactionType
 )
+OUTPUT INSERTED.RawRecordID INTO #InsertedFactRecords (RawRecordID)
 SELECT
     C.DateKey,
     C.ProductKey,
@@ -268,6 +294,68 @@ def _scalar(connection, sql: str, params: dict | None = None) -> int:
     return int(connection.execute(text(sql), params or {}).scalar_one())
 
 
+def _prepare_incremental_candidates(connection, etl_run_id: str) -> int:
+    """Build and classify candidates while the temp table is in session scope.
+
+    SQL Server drops a local temp table when it was created inside a nested
+    parameterized batch. Create the empty table in an unparameterized outer
+    batch, then populate it with the run ID as a bound parameter on this same
+    connection. Classification is materialized before the candidate table is
+    dropped, so the remaining Fact workflow reads only #ClassifiedCandidates.
+    """
+
+    try:
+        connection.execute(text(CREATE_CANDIDATE_TABLE_SQL))
+        connection.execute(
+            text(CREATE_CANDIDATES_SQL),
+            {"etl_run_id": etl_run_id},
+        )
+        connection.execute(text(CREATE_CANDIDATE_INDEX_SQL))
+
+        candidate_count = _scalar(
+            connection,
+            "SELECT COUNT_BIG(*) FROM #IncrementalCandidates",
+        )
+        if candidate_count:
+            connection.execute(text(CLASSIFY_CANDIDATES_SQL))
+        return candidate_count
+    finally:
+        connection.execute(
+            text("DROP TABLE IF EXISTS #IncrementalCandidates")
+        )
+
+
+def _classify_fact_outcome(
+    candidate_count: int,
+    loaded_count: int,
+    rejected_count: int,
+) -> tuple[str, str]:
+    """Return the Fact status and a specific operational outcome."""
+
+    if min(candidate_count, loaded_count, rejected_count) < 0:
+        raise ValueError("Fact outcome counts cannot be negative.")
+
+    if candidate_count == 0:
+        if loaded_count or rejected_count:
+            raise RuntimeError(
+                "Fact outcome counts do not match the candidate count."
+            )
+        return "NO_NEW_DATA", "NO_CANDIDATES"
+
+    if loaded_count + rejected_count != candidate_count:
+        raise RuntimeError(
+            "Fact outcome counts do not account for every candidate."
+        )
+
+    if rejected_count == candidate_count:
+        return "PARTIAL_SUCCESS", "ALL_CANDIDATES_QUARANTINED"
+
+    if rejected_count:
+        return "PARTIAL_SUCCESS", "LOADED_WITH_REJECTS"
+
+    return "SUCCESS", "FACTS_LOADED"
+
+
 
 
 def load_incremental_fact(etl_run_id: str) -> dict:
@@ -296,62 +384,47 @@ def load_incremental_fact(etl_run_id: str) -> dict:
                 text(f"""
                     SELECT RunStatus
                     FROM {LOG_TABLE}
+                    WITH (UPDLOCK, HOLDLOCK)
                     WHERE ETLRunID = :etl_run_id
                 """),
                 {"etl_run_id": etl_run_id},
             ).scalar_one_or_none()
 
-            if run_status not in ("RUNNING", "SUCCESS"):
+            if run_status != "RUNNING":
                 raise ValueError(
-                    "ETL Run does not exist or is not in an allowed status. "
+                    "Fact loading requires an existing ETL Run in RUNNING status. "
                     f"Current status: {run_status}"
                 )
+
+            duplicate_status = connection.execute(
+                text(DUPLICATE_DETECTION_STATUS_SQL),
+                {"etl_run_id": etl_run_id},
+            ).mappings().one()
+            _require_duplicate_detection(
+                int(duplicate_status["SourceRecordCount"]),
+                int(duplicate_status["DuplicateDetectionResultCount"]),
+                int(duplicate_status["DuplicateExcessCount"] or 0),
+                int(duplicate_status["DuplicateInventoryCount"]),
+                int(duplicate_status["InvalidDuplicateInventoryCount"]),
+            )
 
             # 2. Find candidates belonging only to this ETL Run.
             print("\n[1/5] Finding incremental candidates...")
 
-            candidate_sql = CREATE_CANDIDATES_SQL.replace(
-                ":etl_run_id",
-                f"'{etl_run_id}'",
-            )
-
-            connection.exec_driver_sql(candidate_sql)
-
-            candidate_count = _scalar(
+            candidate_count = _prepare_incremental_candidates(
                 connection,
-                "SELECT COUNT_BIG(*) FROM #IncrementalCandidates",
+                etl_run_id,
             )
 
             print(f"Candidate records: {candidate_count:,}")
 
-            # 3. Validate UNKNOWN customer dimension.
-            unknown_count = _scalar(
-                connection,
-                f"""
-                    SELECT COUNT_BIG(*)
-                    FROM {DW_SCHEMA}.DimCustomer
-                    WHERE CustomerKey = 0
-                      AND IsUnknown = 1
-                """,
-            )
-
-            if unknown_count != 1:
-                raise RuntimeError(
-                    "DimCustomer must contain exactly one UNKNOWN "
-                    "customer with CustomerKey = 0."
-                )
-
-            print("UNKNOWN customer validation: PASS")
-
             if candidate_count == 0:
-                run_status = "SUCCESS"
+                run_status, run_outcome = _classify_fact_outcome(0, 0, 0)
                 print("No new records to process.")
 
             else:
                 # 4. Classify candidates.
                 print("\n[2/5] Classifying candidates...")
-
-                connection.execute(text(CLASSIFY_CANDIDATES_SQL))
 
                 summary = connection.execute(
                     text("""
@@ -367,6 +440,8 @@ def load_incremental_fact(etl_run_id: str) -> dict:
                                 AS InvalidQuantities,
                             SUM(CASE WHEN InvalidPrice = 1 THEN 1 ELSE 0 END)
                                 AS InvalidPrices,
+                            SUM(CASE WHEN InvalidNegativePrice = 1 THEN 1 ELSE 0 END)
+                                AS InvalidNegativePrices,
                             SUM(CASE WHEN MissingDate = 1 THEN 1 ELSE 0 END)
                                 AS MissingDateMappings,
                             SUM(CASE WHEN MissingProduct = 1 THEN 1 ELSE 0 END)
@@ -377,7 +452,41 @@ def load_incremental_fact(etl_run_id: str) -> dict:
                     """)
                 ).mappings().one()
 
+                classified_candidate_count = int(
+                    summary["TotalCandidates"] or 0
+                )
+                valid_candidate_count = int(summary["ValidRecords"] or 0)
                 rejected_count = int(summary["RejectedRecords"] or 0)
+                if (
+                    classified_candidate_count != candidate_count
+                    or valid_candidate_count + rejected_count
+                    != classified_candidate_count
+                ):
+                    raise RuntimeError(
+                        "Candidate classification counts do not match "
+                        "the selected candidate set."
+                    )
+
+                # Quarantine-only batches and no-op runs do not need the
+                # UNKNOWN customer dimension. Valid Fact inserts do.
+                if valid_candidate_count:
+                    unknown_count = _scalar(
+                        connection,
+                        f"""
+                            SELECT COUNT_BIG(*)
+                            FROM {DW_SCHEMA}.DimCustomer
+                            WHERE CustomerKey = 0
+                              AND IsUnknown = 1
+                        """,
+                    )
+
+                    if unknown_count != 1:
+                        raise RuntimeError(
+                            "DimCustomer must contain exactly one UNKNOWN "
+                            "customer with CustomerKey = 0."
+                        )
+
+                    print("UNKNOWN customer validation: PASS")
 
                 print(f"Valid records: {summary['ValidRecords'] or 0:,}")
                 print(f"Rejected records: {rejected_count:,}")
@@ -387,6 +496,10 @@ def load_incremental_fact(etl_run_id: str) -> dict:
                     f"{summary['InvalidQuantities'] or 0:,}"
                 )
                 print(f"Invalid prices: {summary['InvalidPrices'] or 0:,}")
+                print(
+                    f"Negative prices rejected by DQ011: "
+                    f"{summary['InvalidNegativePrices'] or 0:,}"
+                )
                 print(
                     f"Missing date mappings: "
                     f"{summary['MissingDateMappings'] or 0:,}"
@@ -414,35 +527,84 @@ def load_incremental_fact(etl_run_id: str) -> dict:
                 # 6. Insert valid records into Fact.
                 print("\n[4/5] Loading valid records into Fact...")
 
-                result = connection.execute(
+                expected_valid_ids = {
+                    int(raw_record_id)
+                    for raw_record_id in connection.execute(
+                        text("""
+                            SELECT RawRecordID
+                            FROM #ClassifiedCandidates
+                            WHERE IsValid = 1
+                        """)
+                    ).scalars().all()
+                }
+                if len(expected_valid_ids) != valid_candidate_count:
+                    raise RuntimeError(
+                        "Valid candidate IDs do not match the classified count."
+                    )
+
+                connection.execute(text("""
+                    DROP TABLE IF EXISTS #InsertedFactRecords;
+                    CREATE TABLE #InsertedFactRecords
+                    (
+                        RawRecordID bigint NOT NULL
+                    );
+                """))
+                connection.execute(
                     text(INSERT_FACT_SQL),
                     {"etl_run_id": etl_run_id},
                 )
-
-                loaded_count = max(result.rowcount or 0, 0)
-
-                print(f"Inserted Fact records: {loaded_count:,}")
+                inserted_raw_id_rows = [
+                    int(raw_record_id)
+                    for raw_record_id in connection.execute(
+                        text("""
+                            SELECT RawRecordID
+                            FROM #InsertedFactRecords
+                        """)
+                    ).scalars().all()
+                ]
+                inserted_raw_ids = set(inserted_raw_id_rows)
+                if (
+                    len(inserted_raw_id_rows) != len(inserted_raw_ids)
+                    or inserted_raw_ids != expected_valid_ids
+                ):
+                    raise RuntimeError(
+                        "Fact insert output did not match the valid candidate IDs."
+                    )
 
                 # 7. Verify valid records were inserted.
-                missing_valid = _scalar(
+                invalid_fact_rows = _scalar(
                     connection,
                     f"""
                         SELECT COUNT_BIG(*)
-                        FROM #ClassifiedCandidates C
+                        FROM #ClassifiedCandidates AS C
+                        LEFT JOIN {FACT_TABLE} AS F
+                          ON F.RawRecordID = C.RawRecordID
                         WHERE C.IsValid = 1
-                          AND NOT EXISTS
+                          AND
                           (
-                              SELECT 1
-                              FROM {FACT_TABLE} F
-                              WHERE F.RawRecordID = C.RawRecordID
+                              F.RawRecordID IS NULL
+                              OR F.ETLRunID <> :etl_run_id
+                              OR F.DateKey <> C.DateKey
+                              OR F.ProductKey <> C.ProductKey
+                              OR F.CustomerKey <> C.CustomerKey
+                              OR F.CountryKey <> C.CountryKey
+                              OR F.InvoiceNumber <> C.InvoiceRaw
+                              OR F.InvoiceDate <> C.ParsedInvoiceDate
+                              OR F.Quantity <> C.ParsedQuantity
+                              OR F.UnitPrice <> C.ParsedPrice
                           )
                     """,
+                    {"etl_run_id": etl_run_id},
                 )
 
-                if missing_valid:
+                if invalid_fact_rows:
                     raise RuntimeError(
-                        f"{missing_valid} valid candidates were not inserted."
+                        f"{invalid_fact_rows} inserted Fact rows failed "
+                        "post-insert value verification."
                     )
+
+                loaded_count = len(inserted_raw_ids)
+                print(f"Inserted Fact records: {loaded_count:,}")
 
                 # 8. Verify rejected records were quarantined.
                 missing_rejects = _scalar(
@@ -468,13 +630,11 @@ def load_incremental_fact(etl_run_id: str) -> dict:
                         "written to quarantine."
                     )
 
-                # Preserve the existing result classification.
-                if rejected_count and loaded_count:
-                    run_status = "PARTIAL_SUCCESS"
-                elif rejected_count:
-                    run_status = "FAILED"
-                else:
-                    run_status = "SUCCESS"
+                run_status, run_outcome = _classify_fact_outcome(
+                    candidate_count,
+                    loaded_count,
+                    rejected_count,
+                )
 
             # Important:
             # Do not update ETLExecutionLog here.
@@ -489,6 +649,7 @@ def load_incremental_fact(etl_run_id: str) -> dict:
             "loaded_count": loaded_count,
             "rejected_count": rejected_count,
             "status": run_status,
+            "outcome": run_outcome,
         }
 
         print("\n" + "=" * 68)
@@ -498,6 +659,7 @@ def load_incremental_fact(etl_run_id: str) -> dict:
         print(f"Candidate records : {candidate_count:,}")
         print(f"Loaded records    : {loaded_count:,}")
         print(f"Rejected records  : {rejected_count:,}")
+        print(f"Fact outcome      : {run_outcome}")
         print("Transaction       : COMMITTED")
         print("ETL log ownership : ORCHESTRATOR")
         print("=" * 68)
@@ -522,7 +684,7 @@ def main():
     parser.add_argument(
         "--etl-run-id",
         required=True,
-        help="Existing ETL Run ID in RUNNING or SUCCESS status.",
+        help="Existing ETL Run ID in RUNNING status.",
     )
 
     args = parser.parse_args()

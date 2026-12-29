@@ -1,10 +1,12 @@
 ﻿import hashlib
 from datetime import datetime, date
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from openpyxl import Workbook
 
+from src import ingest_to_staging
 from src.ingest_to_staging import (
     REQUIRED_COLUMNS,
     calculate_file_hash,
@@ -12,6 +14,8 @@ from src.ingest_to_staging import (
     discover_source_files,
     get_cell_value,
     validate_workbook,
+    source_dir_for_environment,
+    _require_running_etl_run,
 )
 
 
@@ -117,6 +121,15 @@ def test_validate_workbook_with_missing_column():
         validate_workbook(workbook)
 
 
+def test_validate_workbook_rejects_duplicate_required_column():
+    workbook = create_valid_workbook()
+    worksheet = workbook["Year 2009-2010"]
+    worksheet.cell(row=1, column=len(REQUIRED_COLUMNS) + 1).value = "Invoice"
+
+    with pytest.raises(ValueError, match="Duplicate required columns.*Invoice"):
+        validate_workbook(workbook)
+
+
 def test_validate_workbook_with_multiple_sheets():
     workbook = create_valid_workbook()
 
@@ -174,6 +187,7 @@ def test_discover_source_files_only_returns_supported_files(
         "src.ingest_to_staging.SOURCE_DIR",
         tmp_path,
     )
+    monkeypatch.delenv("TEST_SOURCE_FILES", raising=False)
 
     result = discover_source_files()
 
@@ -194,3 +208,252 @@ def test_discover_source_files_when_directory_does_not_exist(
     )
 
     assert discover_source_files() == []
+
+
+def test_source_directory_follows_pipeline_environment(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.ingest_to_staging.PROJECT_DIR", tmp_path)
+
+    assert source_dir_for_environment("TEST") == tmp_path / "data" / "test"
+    assert source_dir_for_environment("PRODUCTION") == (
+        tmp_path / "data" / "raw"
+    )
+
+
+def test_test_discovery_never_scans_data_raw(tmp_path, monkeypatch):
+    test_dir = tmp_path / "data" / "test"
+    raw_dir = tmp_path / "data" / "raw"
+    test_dir.mkdir(parents=True)
+    raw_dir.mkdir(parents=True)
+    (test_dir / "test_fixture.xlsx").touch()
+    (raw_dir / "online_retail_II.xlsx").touch()
+
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "TEST")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", test_dir)
+    monkeypatch.delenv("TEST_SOURCE_FILES", raising=False)
+
+    assert [path.name for path in discover_source_files()] == [
+        "test_fixture.xlsx"
+    ]
+
+
+def test_test_discovery_selects_only_explicit_filenames(tmp_path, monkeypatch):
+    test_dir = tmp_path / "data" / "test"
+    test_dir.mkdir(parents=True)
+    (test_dir / "incremental_test.xlsx").touch()
+    (test_dir / "incremental_test_v2.xlsx").touch()
+    (test_dir / "other.xlsx").touch()
+
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "TEST")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", test_dir)
+    monkeypatch.setenv("TEST_SOURCE_FILES", "incremental_test_v2.xlsx")
+
+    assert [path.name for path in discover_source_files()] == [
+        "incremental_test_v2.xlsx"
+    ]
+
+
+def test_missing_explicit_test_file_fails_without_fallback(tmp_path, monkeypatch):
+    test_dir = tmp_path / "data" / "test"
+    test_dir.mkdir(parents=True)
+    (test_dir / "available.xlsx").touch()
+
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "TEST")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", test_dir)
+    monkeypatch.setenv("TEST_SOURCE_FILES", "missing.xlsx")
+
+    with pytest.raises(ValueError, match="does not exist.*missing.xlsx"):
+        discover_source_files()
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "../raw/online_retail_II.xlsx",
+        r"..\raw\online_retail_II.xlsx",
+        "C:\\raw.xlsx",
+    ],
+)
+def test_explicit_test_selection_rejects_paths(tmp_path, monkeypatch, selection):
+    test_dir = tmp_path / "data" / "test"
+    test_dir.mkdir(parents=True)
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "TEST")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", test_dir)
+    monkeypatch.setenv("TEST_SOURCE_FILES", selection)
+
+    with pytest.raises(ValueError, match="filenames only"):
+        discover_source_files()
+
+
+def test_explicit_test_selection_rejects_unsupported_extensions(
+    tmp_path,
+    monkeypatch,
+):
+    test_dir = tmp_path / "data" / "test"
+    test_dir.mkdir(parents=True)
+    (test_dir / "fixture.csv").touch()
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "TEST")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", test_dir)
+    monkeypatch.setenv("TEST_SOURCE_FILES", "fixture.csv")
+
+    with pytest.raises(ValueError, match="only .xlsx"):
+        discover_source_files()
+
+
+def test_explicit_test_selection_rejects_duplicate_filenames(
+    tmp_path,
+    monkeypatch,
+):
+    test_dir = tmp_path / "data" / "test"
+    test_dir.mkdir(parents=True)
+    (test_dir / "fixture.xlsx").touch()
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "TEST")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", test_dir)
+    monkeypatch.setenv("TEST_SOURCE_FILES", "fixture.xlsx,Fixture.XLSX")
+
+    with pytest.raises(ValueError, match="duplicate filenames"):
+        discover_source_files()
+
+
+def test_production_requires_explicit_file_allowlist(tmp_path, monkeypatch):
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "production.xlsx").touch()
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "PRODUCTION")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", raw_dir)
+    monkeypatch.setenv("TEST_SOURCE_FILES", "missing.xlsx")
+    monkeypatch.delenv("PRODUCTION_SOURCE_FILES", raising=False)
+
+    with pytest.raises(ValueError, match="PRODUCTION_SOURCE_FILES is required"):
+        discover_source_files()
+
+
+def test_unexpected_file_error_is_reported_and_later_files_continue(
+    monkeypatch,
+    tmp_path,
+):
+    first_file = tmp_path / "first.xlsx"
+    second_file = tmp_path / "second.xlsx"
+    monkeypatch.setattr(
+        ingest_to_staging,
+        "discover_source_files",
+        lambda: [first_file, second_file],
+    )
+    process_file = Mock(
+        side_effect=[
+            OSError("synthetic file read failure"),
+            {
+                "file_name": second_file.name,
+                "status": "SUCCESS",
+                "source_count": 2,
+                "loaded_count": 2,
+                "source_file_id": 5,
+                "error_message": None,
+            },
+        ]
+    )
+    monkeypatch.setattr(ingest_to_staging, "process_source_file", process_file)
+
+    summary = ingest_to_staging.main(
+        "00000000-0000-0000-0000-000000000001"
+    )
+
+    assert summary["discovered"] == 2
+    assert summary["failed"] == 1
+    assert summary["successful"] == 1
+    assert summary["source_count"] == 2
+    assert summary["loaded_count"] == 2
+    assert summary["file_results"][0]["file_name"] == first_file.name
+    assert summary["file_results"][0]["error_message"] == (
+        "synthetic file read failure"
+    )
+    process_file.assert_any_call(
+        file_path=first_file,
+        etl_run_id="00000000-0000-0000-0000-000000000001",
+    )
+    process_file.assert_any_call(
+        file_path=second_file,
+        etl_run_id="00000000-0000-0000-0000-000000000001",
+    )
+
+
+@pytest.mark.parametrize("run_status", [
+    "SUCCESS",
+    "PARTIAL_SUCCESS",
+    "FAILED",
+    None,
+])
+def test_ingestion_rejects_non_running_etl_run_before_registration(run_status):
+    class Result:
+        def scalar_one_or_none(self):
+            return run_status
+
+    class Connection:
+        def __init__(self):
+            self.statements = []
+
+        def execute(self, statement, params=None):
+            self.statements.append(str(statement))
+            return Result()
+
+    connection = Connection()
+    with pytest.raises(ValueError, match="RUNNING status"):
+        _require_running_etl_run(
+            connection,
+            "00000000-0000-0000-0000-000000000001",
+        )
+
+    assert len(connection.statements) == 1
+    assert "UPDLOCK, HOLDLOCK" in connection.statements[0]
+    assert "INSERT INTO" not in connection.statements[0].upper()
+
+
+def test_production_selects_only_explicit_files_and_supports_multiple(
+    tmp_path,
+    monkeypatch,
+):
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    for name in ["approved_b.xlsx", "approved_a.XLSX", "unlisted.xlsx"]:
+        (raw_dir / name).touch()
+
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "PRODUCTION")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", raw_dir)
+    monkeypatch.setenv("TEST_SOURCE_FILES", "missing-test-file.xlsx")
+    monkeypatch.setenv(
+        "PRODUCTION_SOURCE_FILES",
+        "approved_b.xlsx,approved_a.XLSX",
+    )
+
+    assert [path.name for path in discover_source_files()] == [
+        "approved_a.XLSX",
+        "approved_b.xlsx",
+    ]
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "",
+        "approved.xlsx,",
+        "../raw.xlsx",
+        r"..\raw.xlsx",
+        "C:\\raw.xlsx",
+        "approved.csv",
+        "approved.xlsx,Approved.XLSX",
+        "missing.xlsx",
+    ],
+)
+def test_production_rejects_invalid_explicit_file_allowlist(
+    tmp_path,
+    monkeypatch,
+    selection,
+):
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "approved.xlsx").touch()
+    monkeypatch.setattr("src.ingest_to_staging.PIPELINE_ENV", "PRODUCTION")
+    monkeypatch.setattr("src.ingest_to_staging.SOURCE_DIR", raw_dir)
+    monkeypatch.setenv("PRODUCTION_SOURCE_FILES", selection)
+
+    with pytest.raises(ValueError, match="PRODUCTION_SOURCE_FILES"):
+        discover_source_files()

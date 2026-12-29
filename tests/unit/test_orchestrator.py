@@ -134,10 +134,18 @@ def assert_finalized(mocks, expected_status):
 # ENVIRONMENT GUARD
 # ============================================================
 
-def test_pipeline_rejects_production_environment():
+def test_pipeline_runs_configured_production_environment(pipeline_mocks):
     with patch.object(orchestrator, "PIPELINE_ENV", "PRODUCTION"):
-        with pytest.raises(RuntimeError, match="TEST"):
-            orchestrator.run_pipeline()
+        result = orchestrator.run_pipeline()
+
+    assert result["environment"] == "PRODUCTION"
+    assert result["status"] == "SUCCESS"
+    assert result["outcome"] == "COMPLETED"
+    pipeline_mocks["create_etl_run"].assert_called_once()
+    pipeline_mocks["run_ingestion"].assert_called_once_with(
+        "test-etl-run-id"
+    )
+    assert_finalized(pipeline_mocks, "SUCCESS")
 
 
 # ============================================================
@@ -253,6 +261,7 @@ def test_pipeline_skips_downstream_when_no_new_records(pipeline_mocks):
     result = orchestrator.run_pipeline()
 
     assert result["status"] == "SUCCESS"
+    assert result["outcome"] == "NO_NEW_DATA"
     assert result["etl_run_id"] == "test-etl-run-id"
 
     for name in [
@@ -284,6 +293,7 @@ def test_pipeline_skips_downstream_when_all_files_were_already_loaded(
     result = orchestrator.run_pipeline()
 
     assert result["status"] == "SUCCESS"
+    assert result["outcome"] == "NO_NEW_DATA"
     assert result["ingestion"]["skipped"] == 2
 
     pipeline_mocks["run_validation"].assert_not_called()
@@ -307,7 +317,7 @@ def test_pipeline_fails_when_all_ingestion_files_fail(pipeline_mocks):
 
     assert result["status"] == "FAILED"
     assert (
-        "All newly discovered source files failed ingestion."
+        "No source rows were loaded and one or more source files failed ingestion."
         in pipeline_mocks["finalize_etl_run"].call_args.kwargs[
             "error_message"
         ]
@@ -327,6 +337,7 @@ def test_pipeline_completes_all_seven_steps_in_order(pipeline_mocks):
     result = orchestrator.run_pipeline()
 
     assert result["status"] == "SUCCESS"
+    assert result["outcome"] == "COMPLETED"
     assert result["environment"] == "TEST"
 
     expected_order = [
@@ -429,6 +440,129 @@ def test_pipeline_returns_partial_success_when_fact_is_partial(
     assert_finalized(pipeline_mocks, "PARTIAL_SUCCESS")
 
 
+def test_pipeline_reports_all_quarantined_candidates_as_partial(
+    pipeline_mocks,
+):
+    pipeline_mocks["load_incremental_fact"].return_value = {
+        "status": "PARTIAL_SUCCESS",
+        "outcome": "ALL_CANDIDATES_QUARANTINED",
+        "candidate_count": 4,
+        "loaded_count": 0,
+        "rejected_count": 4,
+    }
+
+    result = orchestrator.run_pipeline()
+
+    assert result["status"] == "PARTIAL_SUCCESS"
+    assert result["outcome"] == "PARTIAL_RESULTS"
+    assert result["fact"]["outcome"] == "ALL_CANDIDATES_QUARANTINED"
+    assert pipeline_mocks["finalize_etl_run"].call_args.kwargs[
+        "rejected_count"
+    ] == 4
+    assert_finalized(pipeline_mocks, "PARTIAL_SUCCESS")
+
+
+def test_pipeline_preserves_no_fact_candidates_as_successful_no_new_data(
+    pipeline_mocks,
+):
+    pipeline_mocks["load_incremental_fact"].return_value = {
+        "status": "NO_NEW_DATA",
+        "outcome": "NO_CANDIDATES",
+        "candidate_count": 0,
+        "loaded_count": 0,
+        "rejected_count": 0,
+    }
+
+    result = orchestrator.run_pipeline()
+
+    assert result["status"] == "SUCCESS"
+    assert result["outcome"] == "NO_NEW_DATA"
+    assert_finalized(pipeline_mocks, "SUCCESS")
+
+
+def test_pipeline_does_not_downgrade_failed_step_to_partial(pipeline_mocks):
+    pipeline_mocks["run_validation"].return_value = {"status": "FAILED"}
+
+    result = orchestrator.run_pipeline()
+
+    assert result["status"] == "FAILED"
+    assert result["outcome"] == "STEP_FAILED"
+    assert "critical_validation" in result["error_message"]
+    pipeline_mocks["run_warning_validation"].assert_not_called()
+    pipeline_mocks["run_duplicate_detection"].assert_not_called()
+    pipeline_mocks["load_dimensions_incremental"].assert_not_called()
+    pipeline_mocks["load_incremental_fact"].assert_not_called()
+    assert_finalized(pipeline_mocks, "FAILED")
+
+
+@pytest.mark.parametrize(
+    ("step_name", "downstream_names"),
+    [
+        (
+            "run_validation",
+            [
+                "run_warning_validation",
+                "run_duplicate_detection",
+                "run_business_exception_detection",
+                "load_dimensions_incremental",
+                "load_incremental_fact",
+            ],
+        ),
+        (
+            "run_warning_validation",
+            [
+                "run_duplicate_detection",
+                "run_business_exception_detection",
+                "load_dimensions_incremental",
+                "load_incremental_fact",
+            ],
+        ),
+        (
+            "run_duplicate_detection",
+            [
+                "run_business_exception_detection",
+                "load_dimensions_incremental",
+                "load_incremental_fact",
+            ],
+        ),
+        (
+            "run_business_exception_detection",
+            ["load_dimensions_incremental", "load_incremental_fact"],
+        ),
+        ("load_dimensions_incremental", ["load_incremental_fact"]),
+    ],
+)
+def test_pipeline_stops_dependent_steps_when_a_step_reports_failed(
+    pipeline_mocks,
+    step_name,
+    downstream_names,
+):
+    pipeline_mocks[step_name].return_value = {"status": "FAILED"}
+
+    result = orchestrator.run_pipeline()
+
+    assert result["status"] == "FAILED"
+    assert "Pipeline step" in result["error_message"]
+    for downstream_name in downstream_names:
+        pipeline_mocks[downstream_name].assert_not_called()
+    assert_finalized(pipeline_mocks, "FAILED")
+
+
+def test_pipeline_stops_on_unsupported_step_status(pipeline_mocks):
+    pipeline_mocks["run_duplicate_detection"].return_value = {
+        "status": "UNKNOWN",
+    }
+
+    result = orchestrator.run_pipeline()
+
+    assert result["status"] == "FAILED"
+    assert "unsupported status" in result["error_message"]
+    pipeline_mocks["run_business_exception_detection"].assert_not_called()
+    pipeline_mocks["load_dimensions_incremental"].assert_not_called()
+    pipeline_mocks["load_incremental_fact"].assert_not_called()
+    assert_finalized(pipeline_mocks, "FAILED")
+
+
 # ============================================================
 # FAILED PIPELINE
 # ============================================================
@@ -505,6 +639,39 @@ def test_pipeline_stops_after_critical_validation_raises(
     assert_finalized(pipeline_mocks, "FAILED")
 
 
+def test_cli_returns_zero_when_pipeline_succeeds():
+    with patch.object(
+        orchestrator,
+        "run_pipeline",
+        return_value={"status": "SUCCESS"},
+    ) as run_pipeline:
+        assert orchestrator.main() == 0
+
+    run_pipeline.assert_called_once_with(raise_on_error=True)
+
+
+def test_cli_returns_nonzero_when_a_step_reports_failed():
+    with patch.object(
+        orchestrator,
+        "run_pipeline",
+        return_value={"status": "FAILED"},
+    ):
+        assert orchestrator.main() == 1
+
+
+def test_cli_reraises_original_step_exception_after_finalizing(
+    pipeline_mocks,
+):
+    original_error = RuntimeError("Critical validation failed")
+    pipeline_mocks["run_validation"].side_effect = original_error
+
+    with pytest.raises(RuntimeError) as raised:
+        orchestrator.run_pipeline(raise_on_error=True)
+
+    assert raised.value is original_error
+    assert_finalized(pipeline_mocks, "FAILED")
+
+
 # ============================================================
 # ETL COUNTERS AND FINALIZATION ERRORS
 # ============================================================
@@ -555,3 +722,34 @@ def test_pipeline_propagates_finalization_failure(pipeline_mocks):
         orchestrator.run_pipeline()
 
     pipeline_mocks["run_ingestion"].assert_called_once()
+
+
+def test_finalization_failure_does_not_replace_original_step_error(
+    pipeline_mocks,
+):
+    original_error = RuntimeError("Original duplicate detection failure")
+    finalization_error = RuntimeError("Finalization connection failed")
+    pipeline_mocks["run_duplicate_detection"].side_effect = original_error
+    pipeline_mocks["finalize_etl_run"].side_effect = finalization_error
+
+    result = orchestrator.run_pipeline()
+
+    assert result["status"] == "FAILED"
+    assert result["error_message"] == str(original_error)
+    assert result["finalization_error"] == str(finalization_error)
+    pipeline_mocks["load_dimensions_incremental"].assert_not_called()
+
+
+def test_cli_reraises_original_step_error_when_finalization_also_fails(
+    pipeline_mocks,
+):
+    original_error = RuntimeError("Original validation failure")
+    pipeline_mocks["run_validation"].side_effect = original_error
+    pipeline_mocks["finalize_etl_run"].side_effect = RuntimeError(
+        "Finalization connection failed"
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        orchestrator.run_pipeline(raise_on_error=True)
+
+    assert raised.value is original_error

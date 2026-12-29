@@ -175,16 +175,16 @@ def run_validation(etl_run_id: str) -> dict:
         run_exists = connection.execute(
             text(f"""
                 SELECT COUNT(*)
-                FROM {ETL_LOG_TABLE}
+                FROM {ETL_LOG_TABLE} WITH (UPDLOCK, HOLDLOCK)
                 WHERE ETLRunID = :etl_run_id
-                  AND RunStatus IN ('RUNNING', 'SUCCESS')
+                  AND RunStatus = 'RUNNING'
             """),
             {"etl_run_id": normalized_run_id},
         ).scalar_one()
 
         if run_exists == 0:
             raise ValueError(
-                "ETL run does not exist or is not in an allowed status "
+                "Data quality validation requires an ETL run in RUNNING status "
                 f"in {ETL_LOG_TABLE}."
             )
 

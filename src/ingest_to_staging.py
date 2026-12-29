@@ -1,6 +1,7 @@
 
 import hashlib
 import logging
+import os
 from pathlib import Path
 
 
@@ -9,7 +10,12 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from src.database import engine
-from src.config import PIPELINE_ENV, CONFIG
+from src.config import (
+    PIPELINE_ENV,
+    CONFIG,
+    STAGING_SCHEMA,
+    ETL_SCHEMA,
+)
 
 
 # ============================================================
@@ -17,22 +23,31 @@ from src.config import PIPELINE_ENV, CONFIG
 # ============================================================
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-SOURCE_DIR = PROJECT_DIR / "data" / "raw"
+
+
+def source_dir_for_environment(pipeline_env: str = PIPELINE_ENV) -> Path:
+    """Return the source directory assigned to one configured environment."""
+
+    source_subdirectory = {
+        "TEST": "test",
+        "PRODUCTION": "raw",
+    }.get(pipeline_env)
+    if source_subdirectory is None:
+        raise ValueError(f"Unsupported pipeline environment: {pipeline_env}")
+
+    return PROJECT_DIR / "data" / source_subdirectory
+
+
+SOURCE_DIR = source_dir_for_environment()
 
 SUPPORTED_EXTENSIONS = {".xlsx"}
 BATCH_SIZE = 10_000
 
 
-STAGING_SCHEMA = (
-    "staging_test" if PIPELINE_ENV == "TEST" else "staging"
-)
-ETL_SCHEMA = (
-    "etl_test" if PIPELINE_ENV == "TEST" else "etl"
-)
-
 STAGING_TABLE = f"{STAGING_SCHEMA}.RawRetailTransactions"
 
 ETL_SOURCE_FILES_TABLE = f"{ETL_SCHEMA}.ETLSourceFiles"
+ETL_LOG_TABLE = f"{ETL_SCHEMA}.ETLExecutionLog"
 
 if CONFIG["staging_view"].split(".")[0] != STAGING_SCHEMA:
     raise RuntimeError("Environment schema configuration mismatch.")
@@ -98,18 +113,43 @@ INSERT_SQL = text(f"""
 # ============================================================
 
 def discover_source_files():
-    """Find supported source files in data/raw."""
+    """Find supported source files within the configured source directory."""
+
+    if PIPELINE_ENV == "TEST":
+        selected_names = os.getenv("TEST_SOURCE_FILES")
+        if selected_names is not None:
+            return _select_test_source_files(selected_names)
+
+        return _discover_source_files_in_directory()
+
+    if PIPELINE_ENV == "PRODUCTION":
+        selected_names = os.getenv("PRODUCTION_SOURCE_FILES")
+        if selected_names is None:
+            raise ValueError(
+                "PRODUCTION_SOURCE_FILES is required. "
+                "Set an explicit comma-separated list of workbook filenames; "
+                "automatic Production discovery is disabled."
+            )
+        return _select_production_source_files(selected_names)
+
+    raise ValueError(f"Unsupported pipeline environment: {PIPELINE_ENV}")
+
+
+def _discover_source_files_in_directory() -> list[Path]:
+    """Discover all supported files; reserved for TEST auto-discovery."""
 
     if not SOURCE_DIR.exists():
         logging.warning("Source directory does not exist: %s", SOURCE_DIR)
         return []
 
+    source_root = SOURCE_DIR.resolve()
     source_files = sorted(
         path
         for path in SOURCE_DIR.iterdir()
         if path.is_file()
         and path.suffix.lower() in SUPPORTED_EXTENSIONS
         and not path.name.startswith("~$")
+        and path.resolve().is_relative_to(source_root)
     )
 
     logging.info("Discovered %d source file(s).", len(source_files))
@@ -118,6 +158,106 @@ def discover_source_files():
         logging.info("Discovered source file: %s", path.name)
 
     return source_files
+
+
+def _select_test_source_files(selected_names: str) -> list[Path]:
+    """Validate and resolve the TEST workbook allowlist."""
+
+    return _select_explicit_source_files(
+        selected_names,
+        variable_name="TEST_SOURCE_FILES",
+    )
+
+
+def _select_production_source_files(selected_names: str) -> list[Path]:
+    """Validate and resolve the explicit Production workbook allowlist."""
+
+    return _select_explicit_source_files(
+        selected_names,
+        variable_name="PRODUCTION_SOURCE_FILES",
+    )
+
+
+def _select_explicit_source_files(
+    selected_names: str,
+    *,
+    variable_name: str,
+) -> list[Path]:
+    """Resolve explicitly named XLSX files directly under SOURCE_DIR."""
+
+    names = [name.strip() for name in selected_names.split(",")]
+    if not names or any(not name for name in names):
+        raise ValueError(
+            f"{variable_name} must contain one or more filenames."
+        )
+
+    seen_names = set()
+    selected_paths = []
+    source_root = SOURCE_DIR.resolve()
+
+    for name in names:
+        candidate_name = Path(name)
+        if (
+            candidate_name.is_absolute()
+            or candidate_name.drive
+            or candidate_name.name != name
+            or ":" in name
+            or "/" in name
+            or "\\" in name
+        ):
+            raise ValueError(
+                f"{variable_name} accepts filenames only; "
+                f"invalid entry: {name!r}."
+            )
+
+        if candidate_name.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            raise ValueError(
+                f"{variable_name} supports only .xlsx files; "
+                f"invalid entry: {name!r}."
+            )
+
+        normalized_name = name.casefold()
+        if normalized_name in seen_names:
+            raise ValueError(
+                f"{variable_name} contains duplicate filenames: "
+                f"{name!r}."
+            )
+        seen_names.add(normalized_name)
+
+        selected_path = (SOURCE_DIR / name).resolve()
+        if not selected_path.is_relative_to(source_root):
+            raise ValueError(
+                f"Selected {variable_name} file resolves outside "
+                f"{SOURCE_DIR.name}: "
+                f"{name!r}."
+            )
+        if not selected_path.is_file():
+            raise ValueError(
+                f"Selected {variable_name} file does not exist: {name!r}."
+            )
+
+        selected_paths.append(selected_path)
+
+    return sorted(
+        selected_paths,
+        key=lambda path: (path.name.casefold(), path.name),
+    )
+
+
+def _require_running_etl_run(connection, etl_run_id: str) -> None:
+    run_status = connection.execute(
+        text(f"""
+            SELECT RunStatus
+            FROM {ETL_LOG_TABLE} WITH (UPDLOCK, HOLDLOCK)
+            WHERE ETLRunID = :etl_run_id
+        """),
+        {"etl_run_id": etl_run_id},
+    ).scalar_one_or_none()
+    if run_status != "RUNNING":
+        raise ValueError(
+            "Source ingestion requires an existing ETL Run in RUNNING status. "
+            f"Current status: {run_status}"
+        )
 
 
 def calculate_file_hash(file_path: Path) -> str:
@@ -281,6 +421,23 @@ def validate_workbook(workbook):
         if not header_row:
             raise ValueError(f"Worksheet is empty: {sheet_name}")
 
+        normalized_headers = [
+            str(value).strip()
+            for value in header_row
+            if value is not None
+        ]
+        duplicate_required_columns = sorted({
+            column
+            for column in REQUIRED_COLUMNS
+            if normalized_headers.count(column) > 1
+        })
+
+        if duplicate_required_columns:
+            raise ValueError(
+                f"Duplicate required columns in sheet '{sheet_name}': "
+                f"{duplicate_required_columns}"
+            )
+
         header_map = {
             str(value).strip(): index
             for index, value in enumerate(header_row)
@@ -335,6 +492,7 @@ def record_failed_attempt(
     """
 
     with engine.begin() as connection:
+        _require_running_etl_run(connection, etl_run_id)
 
         source_file_id = register_source_file(
             connection=connection,
@@ -424,6 +582,7 @@ def process_source_file(
         # One transaction per file.
         # All batches are committed together or rolled back together.
         with engine.begin() as connection:
+            _require_running_etl_run(connection, etl_run_id)
 
             source_file_id = register_source_file(
                 connection=connection,
@@ -579,10 +738,24 @@ def main(etl_run_id: str):
     file_results = []
 
     for file_path in source_files:
-        result = process_source_file(
-            file_path=file_path,
-            etl_run_id=etl_run_id,
-        )
+        try:
+            result = process_source_file(
+                file_path=file_path,
+                etl_run_id=etl_run_id,
+            )
+        except Exception as error:
+            logging.exception(
+                "Source file processing raised an unexpected error: %s",
+                file_path.name,
+            )
+            result = {
+                "file_name": file_path.name,
+                "status": "FAILED",
+                "source_count": 0,
+                "loaded_count": 0,
+                "source_file_id": None,
+                "error_message": str(error)[:4000],
+            }
 
         status = result["status"]
         results[status] += 1

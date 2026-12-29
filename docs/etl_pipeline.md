@@ -4,7 +4,13 @@
 
 The orchestrator entry point is `src/orchestrator.py::run_pipeline()`.
 
-The fact, reprocessing, and orchestrator modules currently enforce TEST-only execution. Agents must not remove these guards without an explicit feature change and a verified production design.
+The orchestrator and shared ETL modules resolve schema identifiers through
+`src.config` for TEST and PRODUCTION. PRODUCTION requires
+`PIPELINE_ENV=PRODUCTION` and `ALLOW_PRODUCTION=YES`; this opt-in is checked
+when configuration is imported. The fact loader is shared across those
+environments. Correction and reprocessing modules remain TEST-only and are not
+called by the orchestrator. Static support does not establish live database
+compatibility, permissions, or Production runtime readiness.
 
 ## Step sequence
 
@@ -19,6 +25,15 @@ The fact, reprocessing, and orchestrator modules currently enforce TEST-only exe
 9. Central finalization through `finalize_etl_run()`
 
 If ingestion finds no newly loaded records, downstream processing is skipped.
+The orchestrator records this as persisted `SUCCESS` with the returned summary
+outcome `NO_NEW_DATA`; the database's existing RunStatus constraint does not
+need a new enum value. The orchestrator is the sole owner of ETL Run finalization.
+All normal run-scoped ingestion, validation, dimension, duplicate, exception,
+and Fact operations require `RunStatus='RUNNING'`. They query that ETL log row
+with SQL Server `UPDLOCK, HOLDLOCK` hints inside the step transaction, so
+finalization should wait for an in-flight step and a finalized run should be
+rejected on a subsequent call. This locking behavior still requires runtime
+verification against SQL Server.
 
 ## Ingestion
 
@@ -48,9 +63,31 @@ Agents should not remove these safeguards as an optimization unless replacement 
 
 It reads approved corrections from `etl_test.ETLRejectCorrections`, overlays corrected values on raw staging values, revalidates dimensions and values, inserts into Fact, and updates Reject/Correction lifecycle fields in one transaction.
 
+TEST corrections are managed through `src.reject_corrections`. The module
+supports DRAFT creation, update and cancellation, operator-attributed approval,
+restricted reject transitions, and read-only lifecycle getters. Approval uses
+`TEST_OPERATOR_ID` only as an audit attribution; it is not authenticated
+authorization. Only the explicit-ID reprocessor may transition a reject to
+`RESOLVED` or mark a correction `APPLIED`. See
+`docs/rejected_record_reprocessing.md` for the lifecycle and limitations.
+
+## Environment support
+
+| Module group | TEST | PRODUCTION | Evidence |
+| --- | --- | --- | --- |
+| Orchestrator | Supported by configuration | Supported by configuration | Unit-mocked flow; no database runtime |
+| Ingestion, validations, duplicate and business exception detection | Supported by configuration | Supported by configuration | Schema identifiers are config-derived; setup scripts define matching objects |
+| Dimension and Fact loaders | Supported by configuration | Supported by configuration | Dynamic schema identifiers and static DDL review; no database runtime |
+| Correction and rejected-record reprocessing | Supported | Not supported | Explicit TEST-only guards and TEST schema references |
+| Legacy `ingest_test_data.py` | TEST-only | Not supported | Explicit TEST guard and hardcoded TEST table |
+
 ## Known limitations
 
-- The production path is not complete in the tested implementation.
+- No Production SQL Server connection or end-to-end execution has been verified.
+- Existing live database objects may differ from the setup scripts; setup scripts do not substitute for live metadata inspection.
+- PRODUCTION requires `PRODUCTION_SOURCE_FILES`, an explicit comma-separated list of existing `.xlsx` filenames directly under `data/raw`. Missing, empty, path-containing, duplicate, unsupported, or nonexistent entries fail before ingestion. Multiple explicitly selected files remain supported. TEST selection and optional TEST directory discovery are unchanged.
+- Fact outcomes are `SUCCESS` / `FACTS_LOADED` when every candidate is loaded, `PARTIAL_SUCCESS` / `LOADED_WITH_REJECTS` when loaded and quarantined records coexist, `PARTIAL_SUCCESS` / `ALL_CANDIDATES_QUARANTINED` when every candidate is quarantined, and `NO_NEW_DATA` / `NO_CANDIDATES` when no Fact candidates exist. The orchestrator maps the latter to persisted ETL RunStatus `SUCCESS` with returned outcome `NO_NEW_DATA`. Exceptions and steps that report `FAILED` produce persisted `FAILED`.
+- Fact loaded count comes from RawRecordIDs captured by the Fact INSERT statement's `OUTPUT INTO` clause. The same transaction compares that set to all valid classified candidate IDs and checks persisted dimension keys and business values. This is statement-level evidence, but live SQL Server and trigger behavior remain unverified.
 - No scheduler or retry framework is implemented.
 - There is no step-level timing table.
 - The full live database and result counts are UNVERIFIED.

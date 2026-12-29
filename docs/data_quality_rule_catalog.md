@@ -9,7 +9,7 @@
 | DQ002 | StockCode | Must not be NULL | Critical | REJECT |
 | DQ003 | InvoiceDate | Must be a valid datetime | Critical | REJECT |
 | DQ004 | Quantity | Must be a valid integer | Critical | REJECT |
-| DQ005 | Country | Must not be NULL | Warning | REVIEW |
+| DQ005 | Country | Must not be NULL or blank | Warning | REVIEW |
 
 ## 2. Completeness Rules
 
@@ -64,3 +64,5 @@ The fact loader performs additional pre-load checks and uses the following rejec
 | DQ_VALIDATION | A fallback pre-load validation condition was not assigned to a more specific code |
 
 These codes are fact-loader quarantine classifications, not duplicate detection or aggregated DQ rule codes.
+
+DQ011 has two code-path effects: business-exception detection records negative-price exception details, and Fact candidate validation rejects a negative price from `FactRetailTransactions` using the DQ011 code. The source staging row remains available for review; it is not converted into an accepted Fact row.

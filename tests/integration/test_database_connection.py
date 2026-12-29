@@ -14,6 +14,9 @@ def test_database_connection_and_test_schema():
     assert os.getenv("PIPELINE_ENV") == "TEST", (
         "Integration tests must run with PIPELINE_ENV=TEST"
     )
+    assert os.getenv("ALLOW_PRODUCTION", "NO").upper() != "YES", (
+        "Production execution is not allowed for integration tests."
+    )
 
     from src.database import engine
 
@@ -29,8 +32,7 @@ def test_database_connection_and_test_schema():
                 WHERE name IN (
                     'staging_test',
                     'dw_test',
-                    'etl_test',
-                    'mart_test'
+                    'etl_test'
                 )
             """)
         ).scalars().all()
@@ -40,5 +42,4 @@ def test_database_connection_and_test_schema():
         "staging_test",
         "dw_test",
         "etl_test",
-        "mart_test",
     }

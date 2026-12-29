@@ -6,7 +6,15 @@ from pathlib import Path
 import pandas as pd
 from sqlalchemy import text
 
-from database import engine
+try:
+    from src.config import PIPELINE_ENV
+except ImportError:
+    from config import PIPELINE_ENV
+
+try:
+    from src.database import DB_NAME, engine
+except ImportError:
+    from database import DB_NAME, engine
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -65,6 +73,17 @@ def calculate_file_hash(file_path):
 
 
 def main():
+    if PIPELINE_ENV != "TEST":
+        raise RuntimeError(
+            "Legacy test ingestion only supports TEST. "
+            "Set PIPELINE_ENV=TEST before execution."
+        )
+
+    if DB_NAME != "DataQualityDB":
+        raise RuntimeError(
+            "Legacy test ingestion requires DB_NAME=DataQualityDB."
+        )
+
     print("=" * 65)
     print("TEST DATA INGESTION")
     print("=" * 65)
