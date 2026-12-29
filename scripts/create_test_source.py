@@ -4,7 +4,7 @@ from openpyxl import Workbook
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-OUTPUT_FILE = PROJECT_DIR / "data" / "raw" / "incremental_test.xlsx"
+OUTPUT_FILE = PROJECT_DIR / "data" / "test" / "incremental_test.xlsx"
 
 HEADERS = [
     "Invoice",

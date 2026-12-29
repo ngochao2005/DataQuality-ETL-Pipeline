@@ -20,7 +20,7 @@ PIPELINE_NAME = "OnlineRetail_Incremental_Dimension_Load"
 # INCREMENTAL DIMENSION LOAD SQL
 # ============================================================
 
-LOAD_DIMENSIONS_SQL = r"""
+LOAD_DIMENSIONS_SQL_TEMPLATE = r"""
 SET DATEFIRST 7;
 
 ------------------------------------------------------------
@@ -34,7 +34,8 @@ SELECT
     @StartDate = MIN(TRY_CONVERT(DATE, InvoiceDateRaw)),
     @EndDate = MAX(TRY_CONVERT(DATE, InvoiceDateRaw))
 FROM {staging_view}
-WHERE TRY_CONVERT(DATE, InvoiceDateRaw) IS NOT NULL;
+WHERE TRY_CONVERT(DATE, InvoiceDateRaw) IS NOT NULL
+  {date_source_scope};
 
 IF @StartDate IS NOT NULL AND @EndDate IS NOT NULL
 BEGIN
@@ -102,6 +103,7 @@ SELECT DISTINCT
 FROM {staging_view} R
 WHERE R.CountryRaw IS NOT NULL
   AND LTRIM(RTRIM(R.CountryRaw)) <> ''
+  {country_source_scope}
   AND NOT EXISTS (
       SELECT 1
       FROM {dw_schema}.DimCountry D
@@ -123,6 +125,7 @@ SELECT DISTINCT
 FROM {staging_view} R
 WHERE R.CustomerIDRaw IS NOT NULL
   AND LTRIM(RTRIM(R.CustomerIDRaw)) <> ''
+  {customer_source_scope}
   AND NOT EXISTS (
       SELECT 1
       FROM {dw_schema}.DimCustomer D
@@ -162,6 +165,7 @@ WHERE R.CustomerIDRaw IS NOT NULL
         ) AS RowNum
 
     FROM {staging_view}
+    {product_source_scope}
 ),
 
 UniqueRecords AS (
@@ -328,10 +332,36 @@ WHERE NOT EXISTS (
 # STAGING_VIEW and DW_SCHEMA come from src/config.py.
 # Their values are restricted to the predefined environments.
 
-LOAD_DIMENSIONS_SQL = LOAD_DIMENSIONS_SQL.format(
-    staging_view=STAGING_VIEW,
-    dw_schema=DW_SCHEMA,
+LOAD_DIMENSIONS_SQL_TEMPLATE = (
+    LOAD_DIMENSIONS_SQL_TEMPLATE
+    .replace("{staging_view}", STAGING_VIEW)
+    .replace("{dw_schema}", DW_SCHEMA)
 )
+
+
+def _build_load_dimensions_sql(source_run_id: str | None = None) -> str:
+    """Build dimension SQL with an optional filter on every source scan."""
+
+    if source_run_id is None:
+        date_source_scope = ""
+        country_source_scope = ""
+        customer_source_scope = ""
+        product_source_scope = ""
+    else:
+        date_source_scope = "AND ETLRunID = :source_run_id"
+        country_source_scope = "AND R.ETLRunID = :source_run_id"
+        customer_source_scope = "AND R.ETLRunID = :source_run_id"
+        product_source_scope = "WHERE ETLRunID = :source_run_id"
+
+    return LOAD_DIMENSIONS_SQL_TEMPLATE.format(
+        date_source_scope=date_source_scope,
+        country_source_scope=country_source_scope,
+        customer_source_scope=customer_source_scope,
+        product_source_scope=product_source_scope,
+    )
+
+
+LOAD_DIMENSIONS_SQL = _build_load_dimensions_sql()
 
 
 # ============================================================
@@ -339,7 +369,11 @@ LOAD_DIMENSIONS_SQL = LOAD_DIMENSIONS_SQL.format(
 # ============================================================
 
 
-def load_dimensions_incremental(etl_run_id: str) -> dict:
+def load_dimensions_incremental(
+    etl_run_id: str,
+    *,
+    source_run_id: str | None = None,
+) -> dict:
     """
     Incrementally load all dimensions from the configured
     staging view.
@@ -353,6 +387,20 @@ def load_dimensions_incremental(etl_run_id: str) -> dict:
         etl_run_id = str(UUID(etl_run_id))
     except (ValueError, TypeError, AttributeError):
         raise ValueError("Invalid ETL Run ID.")
+
+    if source_run_id is not None:
+        if PIPELINE_ENV != "TEST":
+            raise ValueError(
+                "Source-run scoped dimension loading is TEST-only."
+            )
+        try:
+            source_run_id = str(UUID(source_run_id))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid source ETL Run ID.")
+        if source_run_id != etl_run_id:
+            raise ValueError(
+                "A scoped dimension load must use its own ETL Run ID."
+            )
 
     print("=" * 65)
     print("INCREMENTAL DIMENSION LOAD")
@@ -396,16 +444,16 @@ def load_dimensions_incremental(etl_run_id: str) -> dict:
             run_exists = connection.execute(
                 text(f"""
                     SELECT COUNT(*)
-                    FROM {etl_log_table}
+                    FROM {etl_log_table} WITH (UPDLOCK, HOLDLOCK)
                     WHERE ETLRunID = :etl_run_id
-                      AND RunStatus IN ('RUNNING', 'SUCCESS')
+                      AND RunStatus = 'RUNNING'
                 """),
                 {"etl_run_id": etl_run_id},
             ).scalar_one()
 
             if run_exists == 0:
                 raise ValueError(
-                    "ETL run does not exist or is not in an allowed status."
+                    "Dimension loading requires an ETL run in RUNNING status."
                 )
 
             # ------------------------------------------------
@@ -429,7 +477,12 @@ def load_dimensions_incremental(etl_run_id: str) -> dict:
             print("\nLoading new dimension records...")
 
             connection.execute(
-                text(LOAD_DIMENSIONS_SQL)
+                text(_build_load_dimensions_sql(source_run_id)),
+                (
+                    {"source_run_id": source_run_id}
+                    if source_run_id is not None
+                    else {}
+                ),
             )
 
             # ------------------------------------------------

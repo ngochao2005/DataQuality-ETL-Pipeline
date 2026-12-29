@@ -1,6 +1,10 @@
 
 import os
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 
 raw_pipeline_env = os.getenv("PIPELINE_ENV")
 

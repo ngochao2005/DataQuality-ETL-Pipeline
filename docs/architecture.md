@@ -34,7 +34,8 @@ flowchart TD
 - `src/load_dimensions_incremental.py`: dimension loading.
 - `src/load_fact_incremental.py`: fact loading and reject quarantine.
 - `src/reprocess_rejected_records.py`: TEST-only corrected-record reprocessing.
-- `src/orchestrator.py`: 7-step TEST orchestrator and ETL lifecycle.
+- `src/orchestrator.py`: environment-configured 7-step orchestrator and sole
+  owner of ordinary ETL Run finalization.
 
 ## Data flow
 
@@ -50,9 +51,16 @@ flowchart TD
 
 Source line lineage is preserved through `SourceFileID`, `SourceSheet`, `SourceRowNumber`, and `RawRecordID`.
 
-## Unknown status
+## Environment behavior and verification limits
 
-- Live database object inventory: UNVERIFIED.
-- No live SQL metadata was inspected for this documentation.
-- Production execution support: UNVERIFIED and currently guarded by TEST-only code in several modules.
-- Live row counts and live view definitions: UNVERIFIED.
+- `src.config` requires `PIPELINE_ENV`; TEST maps only to the `_test` schemas.
+- PRODUCTION additionally requires `ALLOW_PRODUCTION=YES` and an explicit
+  `PRODUCTION_SOURCE_FILES` allowlist for source ingestion.
+- Correction and rejected-record reprocessing remain TEST-only.
+- Normal run-scoped modules require an ETL Run in `RUNNING` status. The
+  Orchestrator finalizes the run once as `SUCCESS`, `PARTIAL_SUCCESS`, or
+  `FAILED`.
+- Live database object inventory, constraints/indexes, permissions, locking,
+  row counts and view definitions remain UNVERIFIED.
+- Production code-path support and unit tests do not establish Production
+  runtime readiness.

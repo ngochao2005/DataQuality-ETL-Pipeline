@@ -12,6 +12,10 @@ Prerequisite:
 USE [DataQualityDB];
 GO
 
+IF DB_NAME() <> N'DataQualityDB'
+    THROW 50030, 'TEST setup must run in DataQualityDB only.', 1;
+GO
+
 IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'staging_test') EXEC('CREATE SCHEMA [staging_test]');
 IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'etl_test') EXEC('CREATE SCHEMA [etl_test]');
 IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'dw_test') EXEC('CREATE SCHEMA [dw_test]');
@@ -247,6 +251,42 @@ CREATE TABLE dw_test.FactRetailTransactions (
     CONSTRAINT UQ_FactRetailTransactionsTest_RawRecordID UNIQUE (RawRecordID),
     CONSTRAINT CK_FactRetailTest_TransactionType CHECK (TransactionType IN ('NORMAL_TRANSACTION','CANCELLATION','NEGATIVE_QUANTITY_EXCEPTION','ZERO_PRICE','BAD_DEBT_ADJUSTMENT'))
 );
+GO
+
+-- Ensure the TEST Fact allowlist exists even when the table predates this setup.
+-- Validate existing values first; never rewrite or delete data as setup cleanup.
+IF OBJECT_ID('dw_test.FactRetailTransactions', 'U') IS NULL
+    THROW 50021, 'TEST Fact table is unavailable; TransactionType constraint was not installed.', 1;
+
+IF EXISTS (
+    SELECT 1
+    FROM dw_test.FactRetailTransactions
+    WHERE TransactionType IS NULL
+       OR TransactionType NOT IN
+          ('NORMAL_TRANSACTION','CANCELLATION','NEGATIVE_QUANTITY_EXCEPTION','ZERO_PRICE','BAD_DEBT_ADJUSTMENT')
+)
+    THROW 50022, 'TEST Fact contains a TransactionType outside the approved allowlist; no data was changed.', 1;
+
+IF EXISTS (
+    SELECT 1
+    FROM sys.check_constraints
+    WHERE parent_object_id = OBJECT_ID('dw_test.FactRetailTransactions')
+      AND name = 'CK_FactRetailTest_TransactionType'
+      AND (is_disabled = 1 OR is_not_trusted = 1)
+)
+    THROW 50023, 'The TEST Fact TransactionType CHECK exists but is disabled or untrusted.', 1;
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.check_constraints
+    WHERE parent_object_id = OBJECT_ID('dw_test.FactRetailTransactions')
+      AND name = 'CK_FactRetailTest_TransactionType'
+)
+BEGIN
+    ALTER TABLE dw_test.FactRetailTransactions WITH CHECK
+    ADD CONSTRAINT CK_FactRetailTest_TransactionType
+        CHECK (TransactionType IN ('NORMAL_TRANSACTION','CANCELLATION','NEGATIVE_QUANTITY_EXCEPTION','ZERO_PRICE','BAD_DEBT_ADJUSTMENT'));
+END;
 GO
 
 IF NOT EXISTS (SELECT 1 FROM dw_test.DimCustomer WHERE CustomerKey = 0)
